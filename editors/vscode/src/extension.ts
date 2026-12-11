@@ -108,7 +108,7 @@ function provider(
 export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.languages.registerDocumentFormattingEditProvider(
-      { language: "sql" },
+      [{ language: "sql" }, { language: "postgres" }, { pattern: "**/*.sql" }],
       provider(context),
     ),
   );
