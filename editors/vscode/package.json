@@ -2,7 +2,7 @@
   "name": "sqol",
   "displayName": "SQoL",
   "description": "Format SQL with SQoL, an opinionated formatter that keeps one clause per line.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publisher": "joseavilasg",
   "license": "MIT",
   "repository": {
@@ -46,11 +46,11 @@
     "package": "vsce package"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.6",
-    "@types/node": "^24.0.0",
-    "@types/vscode": "^1.85.0",
-    "@vscode/vsce": "^4.1.0",
-    "ovsx": "^1.4.0",
-    "typescript": "^5.9.0"
+    "@biomejs/biome": "2.6.6",
+    "@types/node": "24.0.0",
+    "@types/vscode": "1.85.0",
+    "@vscode/vsce": "4.1.0",
+    "ovsx": "1.4.0",
+    "typescript": "6.0.3"
   }
 }
