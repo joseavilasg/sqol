@@ -561,3 +561,357 @@ func TestFormatUppercasesBuiltInFunctions(t *testing.T) {
 		t.Errorf("got:\n%s\nwant:\n%s", arrow(got), arrow(want))
 	}
 }
+
+func TestFormatFollowsATaggedDollarQuotedFunction(t *testing.T) {
+	in := "" +
+		"CREATE OR REPLACE FUNCTION f() RETURNS INT LANGUAGE plpgsql AS $FUNCTION$\n" +
+		"DECLARE\n" +
+		"    a INT;\n" +
+		"    b INT;\n" +
+		"BEGIN\n" +
+		"    a := 1;\n" +
+		"    b := a + 1;\n" +
+		"    RETURN b;\n" +
+		"END;\n" +
+		"$FUNCTION$;\n"
+
+	want := "" +
+		"CREATE OR REPLACE FUNCTION f() RETURNS INT LANGUAGE plpgsql AS $FUNCTION$\n" +
+		"DECLARE\n" +
+		"\ta INT;\n" +
+		"\tb INT;\n" +
+		"BEGIN\n" +
+		"\ta := 1;\n" +
+		"\tb := a + 1;\n" +
+		"\tRETURN b;\n" +
+		"END;\n" +
+		"$FUNCTION$;\n"
+
+	if got := format(in); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", arrow(got), arrow(want))
+	}
+}
+
+func TestFormatKeepsACaseExpressionInsideItsBlock(t *testing.T) {
+	in := "" +
+		"DO $$\n" +
+		"BEGIN\n" +
+		"    v := CASE\n" +
+		"        WHEN a = 1 THEN 'one'\n" +
+		"        ELSE 'other'\n" +
+		"    END;\n" +
+		"    x := 1;\n" +
+		"END $$;\n"
+
+	want := "" +
+		"DO $$\n" +
+		"BEGIN\n" +
+		"\tv := CASE\n" +
+		"\t\tWHEN a = 1\n" +
+		"\t\tTHEN 'one'\n" +
+		"\t\tELSE 'other'\n" +
+		"\tEND;\n" +
+		"\tx := 1;\n" +
+		"END $$;\n"
+
+	if got := format(in); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", arrow(got), arrow(want))
+	}
+}
+
+func TestFormatClosesACaseExpressionWithoutClosingItsBlock(t *testing.T) {
+	in := "" +
+		"DO $$\n" +
+		"BEGIN\n" +
+		"    msg := 'x' || CASE\n" +
+		"        WHEN a THEN 'one'\n" +
+		"    ELSE\n" +
+		"        'two'\n" +
+		"    END || '.';\n" +
+		"    log := JSONB_BUILD_OBJECT(\n" +
+		"        'message', CASE\n" +
+		"            WHEN b THEN 'a'\n" +
+		"        ELSE 'b'\n" +
+		"        END,\n" +
+		"        'level', 'info'\n" +
+		"    );\n" +
+		"    after := 1;\n" +
+		"END $$;\n"
+
+	want := "" +
+		"DO $$\n" +
+		"BEGIN\n" +
+		"\tmsg := 'x' || CASE\n" +
+		"\t\tWHEN a\n" +
+		"\t\tTHEN 'one'\n" +
+		"\t\tELSE 'two'\n" +
+		"\tEND || '.';\n" +
+		"\tlog := JSONB_BUILD_OBJECT(\n" +
+		"\t\t'message', CASE\n" +
+		"\t\t\tWHEN b\n" +
+		"\t\t\tTHEN 'a'\n" +
+		"\t\t\tELSE 'b'\n" +
+		"\t\tEND,\n" +
+		"\t\t'level', 'info'\n" +
+		"\t);\n" +
+		"\tafter := 1;\n" +
+		"END $$;\n"
+
+	if got := format(in); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", arrow(got), arrow(want))
+	}
+}
+
+func TestFormatIndentsABlockCommentWithItsBlock(t *testing.T) {
+	in := "" +
+		"DO $$\n" +
+		"BEGIN\n" +
+		"    /*\n" +
+		"        Step one\n" +
+		"    */\n" +
+		"    x := 1;\n" +
+		"END $$;\n"
+
+	want := "" +
+		"DO $$\n" +
+		"BEGIN\n" +
+		"\t/*\n" +
+		"\tStep one\n" +
+		"\t*/\n" +
+		"\tx := 1;\n" +
+		"END $$;\n"
+
+	if got := format(in); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", arrow(got), arrow(want))
+	}
+}
+
+func TestFormatAlignsAMultiLineIfCondition(t *testing.T) {
+	in := "" +
+		"DO $$\n" +
+		"BEGIN\n" +
+		"    IF a IS NULL\n" +
+		"        OR b = 1\n" +
+		"        OR c = 2 THEN\n" +
+		"        x := 1;\n" +
+		"    ELSIF d THEN\n" +
+		"        x := 2;\n" +
+		"    ELSE\n" +
+		"        x := 3;\n" +
+		"    END IF;\n" +
+		"END $$;\n"
+
+	want := "" +
+		"DO $$\n" +
+		"BEGIN\n" +
+		"\tIF a IS NULL\n" +
+		"\t\tOR b = 1\n" +
+		"\t\tOR c = 2 THEN\n" +
+		"\t\tx := 1;\n" +
+		"\tELSIF d THEN\n" +
+		"\t\tx := 2;\n" +
+		"\tELSE\n" +
+		"\t\tx := 3;\n" +
+		"\tEND IF;\n" +
+		"END $$;\n"
+
+	if got := format(in); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", arrow(got), arrow(want))
+	}
+}
+
+func TestFormatIndentsAMultiLineForHeader(t *testing.T) {
+	in := "" +
+		"DO $$\n" +
+		"BEGIN\n" +
+		"    FOR r IN\n" +
+		"        SELECT id FROM t\n" +
+		"        WHERE x = 1\n" +
+		"            AND y = 2\n" +
+		"    LOOP\n" +
+		"        y := r.id;\n" +
+		"    END LOOP;\n" +
+		"END $$;\n"
+
+	want := "" +
+		"DO $$\n" +
+		"BEGIN\n" +
+		"\tFOR r IN\n" +
+		"\t\tSELECT id FROM t\n" +
+		"\t\tWHERE x = 1\n" +
+		"\t\t\tAND y = 2\n" +
+		"\tLOOP\n" +
+		"\t\ty := r.id;\n" +
+		"\tEND LOOP;\n" +
+		"END $$;\n"
+
+	if got := format(in); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", arrow(got), arrow(want))
+	}
+}
+
+func TestFormatDoesNotCloseABlockOnAnIdentifierStartingWithEnd(t *testing.T) {
+	in := "" +
+		"DO $$\n" +
+		"BEGIN\n" +
+		"    end_date := 1;\n" +
+		"    next_one := 2;\n" +
+		"END $$;\n"
+
+	want := "" +
+		"DO $$\n" +
+		"BEGIN\n" +
+		"\tend_date := 1;\n" +
+		"\tnext_one := 2;\n" +
+		"END $$;\n"
+
+	if got := format(in); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", arrow(got), arrow(want))
+	}
+}
+
+func TestFormatSplitsThenOntoItsOwnLine(t *testing.T) {
+	in := "" +
+		"DO $$\n" +
+		"BEGIN\n" +
+		"    v := CASE\n" +
+		"        WHEN a IS NULL\n" +
+		"            OR b = 1 THEN 'x'\n" +
+		"        WHEN c THEN\n" +
+		"            'y'\n" +
+		"        WHEN d THEN\n" +
+		"            CASE\n" +
+		"                WHEN e THEN 1\n" +
+		"                ELSE 0\n" +
+		"            END\n" +
+		"        ELSE\n" +
+		"            'z'\n" +
+		"    END;\n" +
+		"    after := 1;\n" +
+		"END $$;\n"
+
+	want := "" +
+		"DO $$\n" +
+		"BEGIN\n" +
+		"\tv := CASE\n" +
+		"\t\tWHEN a IS NULL\n" +
+		"\t\t\tOR b = 1\n" +
+		"\t\tTHEN 'x'\n" +
+		"\n" +
+		"\t\tWHEN c\n" +
+		"\t\tTHEN 'y'\n" +
+		"\n" +
+		"\t\tWHEN d\n" +
+		"\t\tTHEN CASE\n" +
+		"\t\t\tWHEN e\n" +
+		"\t\t\tTHEN 1\n" +
+		"\t\t\tELSE 0\n" +
+		"\t\tEND\n" +
+		"\n" +
+		"\t\tELSE 'z'\n" +
+		"\tEND;\n" +
+		"\tafter := 1;\n" +
+		"END $$;\n"
+
+	if got := format(in); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", arrow(got), arrow(want))
+	}
+}
+
+func TestFormatTreatsIntoAsAClause(t *testing.T) {
+	in := "" +
+		"DO $$\n" +
+		"BEGIN\n" +
+		"    SELECT id\n" +
+		"        INTO v_id\n" +
+		"        FROM parameters\n" +
+		"        WHERE modulo = 'Trabajadores';\n" +
+		"    SELECT\n" +
+		"        a,\n" +
+		"        b\n" +
+		"        INTO\n" +
+		"        v_a,\n" +
+		"        v_b\n" +
+		"        FROM t;\n" +
+		"    SELECT COUNT(*)\n" +
+		"        FROM worker_evaluation\n" +
+		"        WHERE id_trabajador = v_id\n" +
+		"            AND end_date < v_today\n" +
+		"        INTO v_total;\n" +
+		"END $$;\n"
+
+	want := "" +
+		"DO $$\n" +
+		"BEGIN\n" +
+		"\tSELECT id\n" +
+		"\tINTO v_id\n" +
+		"\tFROM parameters\n" +
+		"\tWHERE modulo = 'Trabajadores';\n" +
+		"\tSELECT\n" +
+		"\t\ta,\n" +
+		"\t\tb\n" +
+		"\tINTO\n" +
+		"\t\tv_a,\n" +
+		"\t\tv_b\n" +
+		"\tFROM t;\n" +
+		"\tSELECT COUNT(*)\n" +
+		"\tFROM worker_evaluation\n" +
+		"\tWHERE id_trabajador = v_id\n" +
+		"\t\tAND end_date < v_today\n" +
+		"\tINTO v_total;\n" +
+		"END $$;\n"
+
+	if got := format(in); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", arrow(got), arrow(want))
+	}
+}
+
+func TestFormatKeepsTheThenOfACaseStatementOnItsHeaderLine(t *testing.T) {
+	in := "" +
+		"DO $$\n" +
+		"BEGIN\n" +
+		"CASE v_tipo\n" +
+		"WHEN 1 THEN\n" +
+		"v_resultado := 'uno';\n" +
+		"v_contador := v_contador + 1;\n" +
+		"WHEN 2 THEN\n" +
+		"v_resultado := 'dos';\n" +
+		"ELSE\n" +
+		"v_resultado := 'otro';\n" +
+		"END CASE;\n" +
+		"CASE\n" +
+		"WHEN a = 1 THEN\n" +
+		"IF b THEN\n" +
+		"x := 1;\n" +
+		"END IF;\n" +
+		"WHEN a = 2 THEN\n" +
+		"x := 2;\n" +
+		"END CASE;\n" +
+		"END $$;\n"
+
+	want := "" +
+		"DO $$\n" +
+		"BEGIN\n" +
+		"\tCASE v_tipo\n" +
+		"\t\tWHEN 1 THEN\n" +
+		"\t\t\tv_resultado := 'uno';\n" +
+		"\t\t\tv_contador := v_contador + 1;\n" +
+		"\t\tWHEN 2 THEN\n" +
+		"\t\t\tv_resultado := 'dos';\n" +
+		"\t\tELSE\n" +
+		"\t\t\tv_resultado := 'otro';\n" +
+		"\tEND CASE;\n" +
+		"\tCASE\n" +
+		"\t\tWHEN a = 1 THEN\n" +
+		"\t\t\tIF b THEN\n" +
+		"\t\t\t\tx := 1;\n" +
+		"\t\t\tEND IF;\n" +
+		"\t\tWHEN a = 2 THEN\n" +
+		"\t\t\tx := 2;\n" +
+		"\tEND CASE;\n" +
+		"END $$;\n"
+
+	if got := format(in); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", arrow(got), arrow(want))
+	}
+}

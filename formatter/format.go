@@ -11,6 +11,12 @@
 // of the line that opened them. A FOR or WHILE header that ends with LOOP
 // opens one too.
 //
+// Inside a CASE, WHEN, THEN and ELSE sit one level below it and their conditions
+// and expressions one level below them. A CASE expression splits THEN onto its
+// own line with the branch expression, taking that expression from the following
+// line when the source had it there. A CASE statement keeps THEN at the end of
+// its WHEN header like IF and closes with END CASE.
+//
 // Three shapes have a rule of their own. The columns of a CREATE TABLE line up
 // in three fields: the name, the type, and then NOT NULL or the default. The ON
 // of a CREATE INDEX sits one level under the CREATE, and a WHERE that filters
@@ -20,7 +26,7 @@
 // The transform is whitespace only. String literals, quoted identifiers and
 // comments keep their text; a line is never reflowed, only reindented, except a
 // SELECT whose list continues on the next line, which moves the list under the
-// keyword.
+// keyword, and a CASE branch, which splits THEN onto its own line.
 package formatter
 
 import (
@@ -30,10 +36,12 @@ import (
 )
 
 var (
-	keywordRe = regexp.MustCompile(`^(SELECT|FROM|WHERE|GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|OFFSET|RETURNING|VALUES|SET|UNION|EXCEPT|INTERSECT|INSERT|UPDATE|DELETE|WITH|JOIN|LEFT|RIGHT|INNER|FULL|CROSS|ON|USING|WINDOW)\b`)
-	starterRe = regexp.MustCompile(`^(SELECT|INSERT|UPDATE|DELETE|WITH)\b`)
-	selectRe  = regexp.MustCompile(`^SELECT\b`)
-	unionRe   = regexp.MustCompile(`\bUNION(\s+ALL)?\b`)
+	dollarTagRe = regexp.MustCompile(`\$([A-Za-z_][A-Za-z0-9_]*)?\$$`)
+	wordRe      = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
+	keywordRe   = regexp.MustCompile(`^(SELECT|FROM|WHERE|GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|OFFSET|RETURNING|VALUES|SET|UNION|EXCEPT|INTERSECT|INSERT|INTO|UPDATE|DELETE|WITH|JOIN|LEFT|RIGHT|INNER|FULL|CROSS|ON|USING|WINDOW)\b`)
+	starterRe   = regexp.MustCompile(`^(SELECT|INSERT|UPDATE|DELETE|WITH)\b`)
+	selectRe    = regexp.MustCompile(`^SELECT\b`)
+	unionRe     = regexp.MustCompile(`\bUNION(\s+ALL)?\b`)
 )
 
 // Settle applies the rewrite until the text stops changing. One pass is enough
@@ -65,16 +73,70 @@ type source struct {
 func readLines(raw string) []source {
 	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
 	out := make([]source, len(lines))
+	blockDepth := 0
 	for i, text := range lines {
 		m := mask(text)
 		trim := strings.TrimSpace(text)
+		inside := blockDepth > 0
+		comment := inside || strings.HasPrefix(trim, "--") || strings.HasPrefix(trim, "/*")
 		out[i] = source{
 			text: text, trim: trim, masked: m,
 			blank:   trim == "",
-			comment: strings.HasPrefix(trim, "--"),
+			comment: comment,
 		}
+		blockDepth = blockDepthAfter(text, blockDepth)
 	}
 	return out
+}
+
+// blockDepthAfter walks one line and returns the block-comment depth at its end,
+// starting from the depth it had at the start.
+func blockDepthAfter(text string, depth int) int {
+	for i := 0; i < len(text); {
+		if depth > 0 {
+			if strings.HasPrefix(text[i:], "/*") {
+				depth++
+				i += 2
+				continue
+			}
+			if strings.HasPrefix(text[i:], "*/") {
+				depth--
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+		switch {
+		case strings.HasPrefix(text[i:], "--"):
+			return depth
+		case text[i] == '\'':
+			i++
+			for i < len(text) {
+				if text[i] == '\'' {
+					if i+1 < len(text) && text[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+		case text[i] == '"':
+			i++
+			for i < len(text) && text[i] != '"' {
+				i++
+			}
+			i++
+		case strings.HasPrefix(text[i:], "/*"):
+			depth++
+			i += 2
+		default:
+			i++
+		}
+	}
+	return depth
 }
 
 // mask blanks quoted text, quoted identifiers and comments. The result keeps the
@@ -179,14 +241,18 @@ type openParen struct {
 type block struct {
 	kind   string
 	indent int
+	inCond bool
 }
 
 type formatter struct {
 	parens     []openParen // the line that opened each parenthesis
 	blocks     []block
-	inBody     bool // inside a DO $$ ... $$ body
-	stmtBase   int  // level of the first line of the current statement
-	prevInd    int  // level of the previous code line
+	inBody     bool   // inside a dollar-quoted body
+	bodyTag    string // the delimiter that opened the body, $$ or $tag$
+	ifHeader   bool   // inside a multi-line IF or ELSIF condition
+	loopHeader bool   // inside a multi-line FOR or WHILE header
+	stmtBase   int    // level of the first line of the current statement
+	prevInd    int    // level of the previous code line
 	prevTrim   string
 	prevClose  bool // the previous code line closed a parenthesis
 	prevClause bool // the previous code line was a clause keyword
@@ -204,7 +270,11 @@ type formatter struct {
 func (f *formatter) base() int {
 	level := 0
 	if len(f.blocks) > 0 {
-		level = f.blocks[len(f.blocks)-1].indent + 1
+		top := f.blocks[len(f.blocks)-1]
+		level = top.indent + 1
+		if top.kind == "case" || top.kind == "case_stmt" {
+			level = top.indent + 2
+		}
 	}
 	if len(f.parens) > 0 {
 		if deeper := f.parens[len(f.parens)-1].indent + 1; deeper > level {
@@ -233,6 +303,25 @@ func (f *formatter) topKind() string {
 		return ""
 	}
 	return f.blocks[len(f.blocks)-1].kind
+}
+
+func (f *formatter) topIndent() int {
+	if len(f.blocks) == 0 {
+		return 0
+	}
+	return f.blocks[len(f.blocks)-1].indent
+}
+
+func (f *formatter) topBlock() *block {
+	if len(f.blocks) == 0 {
+		return nil
+	}
+	return &f.blocks[len(f.blocks)-1]
+}
+
+func (f *formatter) inCase() bool {
+	kind := f.topKind()
+	return kind == "case" || kind == "case_stmt"
 }
 
 // continuation is the level of a line that neither starts a clause nor opens a
@@ -320,11 +409,97 @@ func (f *formatter) clause(trim, upper string) int {
 // format rewrites one document in a single pass.
 func format(raw string) string {
 	lines := prepare(raw)
-	r := &renderer{f: &formatter{fresh: true}}
-	for _, ln := range lines {
-		r.line(ln)
+	r := &renderer{f: &formatter{fresh: true}, lines: lines}
+	for r.at = 0; r.at < len(r.lines); r.at++ {
+		r.line(r.lines[r.at])
 	}
-	return r.text()
+	return spaceCaseBranches(r.text())
+}
+
+// spaceCaseBranches separates the branches of a CASE with a blank line when at
+// least one branch occupies more than its WHEN/THEN pair. A compact CASE keeps
+// its branches together.
+func spaceCaseBranches(text string) string {
+	lines := strings.Split(text, "\n")
+	type branch struct {
+		kind  string
+		start int
+		end   int
+	}
+	type scope struct {
+		branches []branch
+		stmt     bool
+	}
+	var stack []*scope
+	inserts := make(map[int]bool)
+	blockDepth := 0
+	for i, line := range lines {
+		comment := blockDepth > 0 || strings.HasPrefix(strings.TrimSpace(line), "--") || strings.HasPrefix(strings.TrimSpace(line), "/*")
+		if !comment {
+			trim := strings.TrimSpace(line)
+			upper := strings.ToUpper(trim)
+			if len(stack) > 0 {
+				top := stack[len(stack)-1]
+				if startsWord(upper, "WHEN") || startsWord(upper, "ELSE") {
+					if len(top.branches) > 0 {
+						top.branches[len(top.branches)-1].end = i - 1
+					}
+					kind := "WHEN"
+					if startsWord(upper, "ELSE") {
+						kind = "ELSE"
+					}
+					top.branches = append(top.branches, branch{kind: kind, start: i})
+				}
+			}
+			delta := caseDelta(trim)
+			for k := 0; k < delta; k++ {
+				scope := &scope{}
+				if k == 0 && startsWord(upper, "CASE") {
+					scope.stmt = true
+				}
+				stack = append(stack, scope)
+			}
+			for k := 0; k > delta; k-- {
+				if len(stack) == 0 {
+					break
+				}
+				top := stack[len(stack)-1]
+				if len(top.branches) > 0 {
+					top.branches[len(top.branches)-1].end = i - 1
+				}
+				expanded := false
+				for _, b := range top.branches {
+					length := b.end - b.start + 1
+					if (b.kind == "WHEN" && length > 2) || (b.kind == "ELSE" && length > 1) {
+						expanded = true
+					}
+				}
+				if expanded && !top.stmt {
+					for bi, b := range top.branches {
+						if bi == 0 {
+							continue
+						}
+						if b.start > 0 && strings.TrimSpace(lines[b.start-1]) != "" {
+							inserts[b.start] = true
+						}
+					}
+				}
+				stack = stack[:len(stack)-1]
+			}
+		}
+		blockDepth = blockDepthAfter(line, blockDepth)
+	}
+	if len(inserts) == 0 {
+		return text
+	}
+	out := make([]string, 0, len(lines)+len(inserts))
+	for i, line := range lines {
+		if inserts[i] && len(out) > 0 && strings.TrimSpace(out[len(out)-1]) != "" {
+			out = append(out, "")
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
 }
 
 // prepare uppercases the keywords and lines up the columns of every table. The
@@ -346,6 +521,8 @@ type renderer struct {
 	f        *formatter
 	out      []string
 	lastCode string
+	lines    []source
+	at       int
 }
 
 func (r *renderer) line(ln source) {
@@ -385,6 +562,9 @@ func (r *renderer) comment(ln source) {
 func (r *renderer) code(ln source) {
 	trim := ln.trim
 	upper := strings.ToUpper(trim)
+	if r.normalizeCaseLine(ln, trim, upper) {
+		return
+	}
 	isUnion := r.unionSpacing(upper)
 
 	if r.closeRun(trim) {
@@ -398,6 +578,67 @@ func (r *renderer) code(ln source) {
 		return
 	}
 	r.plain(ln, trim, cur, isUnion)
+}
+
+// normalizeCaseLine splits a CASE branch's THEN onto its own line and pulls
+// the expression that followed it, or sat on the next line, onto that line.
+func (r *renderer) normalizeCaseLine(ln source, trim, upper string) bool {
+	if r.f.topKind() != "case" {
+		return false
+	}
+	whenLine := startsWord(upper, "WHEN")
+	condCont := r.f.topBlock().inCond && (startsWord(upper, "AND") || startsWord(upper, "OR"))
+	if whenLine || condCont {
+		pos := thenWordIndex(trim)
+		if pos < 0 {
+			return false
+		}
+		prefix := strings.TrimSpace(trim[:pos])
+		rest := strings.TrimSpace(trim[pos+len("THEN"):])
+		if rest == "" && r.acceptNextCaseExpression() {
+			rest = r.lines[r.at+1].trim
+			r.at++
+		}
+		r.line(makeLine(prefix))
+		thenText := "THEN"
+		if rest != "" {
+			thenText += " " + rest
+		}
+		r.line(makeLine(thenText))
+		return true
+	}
+	if startsWord(upper, "THEN") || startsWord(upper, "ELSE") {
+		rest := strings.TrimSpace(trim[len("THEN"):])
+		if rest != "" || !r.acceptNextCaseExpression() {
+			return false
+		}
+		merged := trim[:len("THEN")] + " " + r.lines[r.at+1].trim
+		r.at++
+		r.line(makeLine(merged))
+		return true
+	}
+	return false
+}
+
+func (r *renderer) acceptNextCaseExpression() bool {
+	if r.at+1 >= len(r.lines) {
+		return false
+	}
+	next := r.lines[r.at+1]
+	return !next.blank && !next.comment
+}
+
+func makeLine(text string) source {
+	return source{text: text, trim: strings.TrimSpace(text), masked: mask(text)}
+}
+
+func thenWordIndex(trim string) int {
+	for _, span := range wordRe.FindAllStringIndex(mask(trim), -1) {
+		if strings.EqualFold(trim[span[0]:span[1]], "THEN") {
+			return span[0]
+		}
+	}
+	return -1
 }
 
 // unionSpacing puts a blank line on each side of a UNION: it separates two
@@ -602,9 +843,12 @@ func (r *renderer) plain(ln source, trim string, cur int, isUnion bool) {
 	if strings.HasSuffix(trim, ";") {
 		r.f.fresh = true
 	}
-	if !r.f.inBody && strings.HasSuffix(ln.masked, "$$") {
-		r.f.inBody = true
-		r.f.fresh = true
+	if !r.f.inBody {
+		if tag, ok := dollarTagAtEnd(ln.masked); ok {
+			r.f.inBody = true
+			r.f.bodyTag = tag
+			r.f.fresh = true
+		}
 	}
 }
 
@@ -632,49 +876,111 @@ func (f *formatter) statement(trim, upper string) int {
 	return f.continuation(trim)
 }
 
-// body computes the level of a line inside a DO block.
+// body computes the level of a line inside a dollar-quoted body.
 func (f *formatter) body(trim, upper string) int {
 	if closes := leadingCloses(trim); closes > 0 {
 		// `) THEN` ends the condition of an IF, so the body starts after it.
 		shut := strings.ToUpper(strings.TrimSpace(trim[closes:]))
-		if shut == "THEN" || shut == "LOOP" || shut == "DO" {
+		level := f.closeParens(closes)
+		switch shut {
+		case "THEN":
 			f.fresh = true
+			f.ifHeader = false
+			f.inClause = false
+		case "LOOP", "DO":
+			f.fresh = true
+			f.loopHeader = false
+			f.inClause = false
 		}
-		return f.closeParens(closes)
+		return level
 	}
 
-	switch {
-	case strings.HasPrefix(upper, "END $$"):
-		// Closes the body: the level returns to the DO statement's.
+	if tag := f.bodyTag; tag != "" && closesBody(trim, tag) {
+		// Closes the body: the level returns to the statement that opened it.
 		for len(f.blocks) > 0 {
 			f.pop()
 		}
 		f.inBody = false
+		f.bodyTag = ""
+		f.ifHeader = false
+		f.loopHeader = false
 		f.inClause = false
 		f.fresh = true
 		return 0
+	}
 
-	case strings.HasPrefix(upper, "END"):
+	// The LOOP line ends a multi-line FOR or WHILE header. Its block was
+	// already pushed on the header's first line so the header lines could sit
+	// one level under it.
+	if f.loopHeader && upper == "LOOP" {
+		f.loopHeader = false
 		f.inClause = false
+		f.fresh = true
+		return f.topIndent()
+	}
+
+	switch {
+	case startsWord(upper, "END"):
+		kind := f.topKind()
+		f.inClause = false
+		if kind == "if" {
+			f.ifHeader = false
+		}
+		if kind == "loop" {
+			f.loopHeader = false
+		}
 		f.fresh = true
 		return f.pop()
 
-	case strings.HasPrefix(upper, "ELSIF"), upper == "ELSE":
+	case f.inCase() && startsWord(upper, "WHEN"):
+		cur := f.topIndent() + 1
 		f.inClause = false
-		f.fresh = true
-		if len(f.blocks) > 0 {
-			return f.blocks[len(f.blocks)-1].indent
-		}
-		return 0
+		f.ifHeader = false
+		f.fresh = false
+		f.topBlock().inCond = true
+		f.applyCaseDelta(trim, cur)
+		return cur
 
-	case strings.HasPrefix(upper, "DECLARE"):
+	case f.inCase() && startsWord(upper, "THEN"):
+		cur := f.topIndent() + 1
+		f.inClause = false
+		f.ifHeader = false
+		f.fresh = false
+		f.topBlock().inCond = false
+		f.applyCaseDelta(trim, cur)
+		return cur
+
+	case f.inCase() && startsWord(upper, "ELSE"):
+		cur := f.topIndent() + 1
+		f.inClause = false
+		f.ifHeader = false
+		f.fresh = false
+		f.topBlock().inCond = false
+		f.applyCaseDelta(trim, cur)
+		return cur
+
+	case startsWord(upper, "ELSIF"):
+		cur := f.topIndent()
+		f.ifHeader = !endsWithThen(upper)
+		f.inClause = f.ifHeader
+		f.andIndent = cur + 1
+		f.fresh = !f.ifHeader
+		return cur
+
+	case upper == "ELSE" && f.topKind() == "if":
+		f.inClause = false
+		f.ifHeader = false
+		f.fresh = true
+		return f.topIndent()
+
+	case startsWord(upper, "DECLARE"):
 		f.inClause = false
 		f.fresh = true
 		cur := f.base()
 		f.push("declare", cur)
 		return cur
 
-	case strings.HasPrefix(upper, "BEGIN"), upper == "BEGIN":
+	case startsWord(upper, "BEGIN"):
 		f.inClause = false
 		f.fresh = true
 		if f.topKind() == "declare" {
@@ -684,30 +990,129 @@ func (f *formatter) body(trim, upper string) int {
 		f.push("begin", cur)
 		return cur
 
-	case strings.HasPrefix(upper, "IF "), upper == "IF":
-		f.inClause = false
-		f.fresh = true
+	case startsWord(upper, "IF"):
 		cur := f.base()
 		f.push("if", cur)
+		f.ifHeader = !endsWithThen(upper)
+		f.inClause = f.ifHeader
+		f.andIndent = cur + 1
+		f.fresh = !f.ifHeader
 		return cur
 
-	case opensLoop(upper),
-		strings.HasPrefix(upper, "CASE"), upper == "CASE":
+	case opensLoop(upper):
 		f.inClause = false
 		f.fresh = true
 		cur := f.base()
 		f.push("loop", cur)
 		return cur
+
+	case startsWord(upper, "FOR"), startsWord(upper, "WHILE"):
+		// A header that continues on the next lines pushes its loop block now,
+		// so its continuation lines sit one level under it. The LOOP line
+		// returns to the header's level without pushing again.
+		f.inClause = false
+		f.fresh = true
+		cur := f.base()
+		f.push("loop", cur)
+		f.loopHeader = true
+		f.fresh = false
+		return cur
+
+	case startsWord(upper, "CASE"):
+		f.inClause = false
+		f.fresh = false
+		cur := f.base()
+		n := caseDelta(trim)
+		for ; n > 0; n-- {
+			f.push("case_stmt", cur)
+		}
+		for ; n < 0; n++ {
+			f.pop()
+		}
+		return cur
 	}
 
-	// A statement inside the body follows the same clause rules as outside.
-	if keywordRe.MatchString(trim) {
-		return f.clause(trim, upper)
+	if f.inCase() {
+		cur := f.base()
+		f.applyCaseDelta(trim, cur)
+		return cur
 	}
-	if isAndOr(upper) && f.inClause {
-		return max(f.andIndent, f.base())
+
+	var cur int
+	switch {
+	case keywordRe.MatchString(trim):
+		cur = f.clause(trim, upper)
+	case isAndOr(upper) && f.inClause:
+		cur = max(f.andIndent, f.base())
+	default:
+		cur = f.continuation(trim)
 	}
-	return f.continuation(trim)
+	if f.ifHeader && endsWithThen(upper) && f.topKind() == "if" {
+		f.ifHeader = false
+		f.inClause = false
+		f.fresh = true
+	}
+	f.applyCaseDelta(trim, cur)
+	return cur
+}
+
+func (f *formatter) applyCaseDelta(trim string, cur int) {
+	n := caseDelta(trim)
+	for ; n > 0; n-- {
+		f.push("case", cur)
+	}
+	for ; n < 0; n++ {
+		f.pop()
+	}
+}
+
+// startsWord reports whether upper begins with word and the next byte, when
+// there is one, does not continue it. `end_date` names a column, not a closer.
+func startsWord(upper, word string) bool {
+	if !strings.HasPrefix(upper, word) {
+		return false
+	}
+	return len(upper) == len(word) || !isWordByte(upper[len(word)])
+}
+
+func endsWithThen(upper string) bool {
+	u := strings.TrimSpace(upper)
+	return u == "THEN" || strings.HasSuffix(u, " THEN")
+}
+
+// caseDelta counts the CASE constructs a line opens minus the ones it closes.
+// END IF and END LOOP belong to their own blocks, and the CASE of an END CASE
+// line is part of the closer. An inline CASE ... END nets to zero.
+func caseDelta(trim string) int {
+	words := wordRe.FindAllString(mask(trim), -1)
+	delta := 0
+	for i, w := range words {
+		switch strings.ToUpper(w) {
+		case "CASE":
+			if i > 0 && strings.EqualFold(words[i-1], "END") {
+				continue
+			}
+			delta++
+		case "END":
+			if i+1 < len(words) {
+				next := strings.ToUpper(words[i+1])
+				if next == "IF" || next == "LOOP" {
+					continue
+				}
+			}
+			delta--
+		}
+	}
+	return delta
+}
+
+func dollarTagAtEnd(masked string) (string, bool) {
+	tag := dollarTagRe.FindString(strings.TrimRight(masked, " \t"))
+	return tag, tag != ""
+}
+
+func closesBody(trim, tag string) bool {
+	return strings.HasPrefix(trim, tag) || strings.HasPrefix(trim, "END "+tag)
 }
 
 // opensLoop reports a line that opens a loop: LOOP on its own, or the FOR or
