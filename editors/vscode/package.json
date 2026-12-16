@@ -2,7 +2,7 @@
   "name": "sqol",
   "displayName": "SQoL",
   "description": "Format SQL with SQoL, an opinionated formatter that keeps one clause per line.",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "publisher": "joseavilasg",
   "license": "MIT",
   "repository": {
@@ -21,7 +21,9 @@
     "sqol"
   ],
   "activationEvents": [
-    "onLanguage:sql"
+    "onLanguage:sql",
+    "onLanguage:postgres",
+    "workspaceContains:**/*.sql"
   ],
   "main": "./out/extension.js",
   "packageManager": "pnpm@12.3.4",
